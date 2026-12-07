@@ -213,7 +213,7 @@ const OPENINGS = [
 // ---------------------------------------------------------------- game play + mining
 const seen = new Set(); // fen keys of mined / attempted candidates
 let verifiedCount = 0;
-const stats = { games: 0, candidates: 0, mined: 0, verified: 0, rejectedVerify: 0 };
+const stats = { games: 0, plies: 0, candidates: 0, notUnique: 0, recapture: 0, notMistake: 0, lineFail: 0, mined: 0, verified: 0, rejectedVerify: 0 };
 
 function chooseMove(lines, temp, blunder) {
   if (lines.length === 1) return lines[0].move;
@@ -328,7 +328,9 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
         stats.candidates++;
         const first = await mine.analyse(fen, { depth: MINE_DEPTH, multipv: 2 });
         const u = uniqueWin(first.lines);
-        if (u.ok && !isTrivialRecapture(prev.move, fen, first.lines[0].move)) {
+        if (!u.ok) stats.notUnique++;
+        else if (isTrivialRecapture(prev.move, fen, first.lines[0].move)) stats.recapture++;
+        else {
           // was the opponent's move a mistake? deep eval of the position before it (solver POV)
           const pre = await mine.analyse(prev.fen, { depth: MINE_DEPTH - 1, multipv: 1 });
           const preSolver = -toCp(pre.lines[0]);
@@ -336,9 +338,11 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
           const wasMistake =
             firstCp - preSolver >= 200 &&
             (preSolver < 300 || (u.mate != null && u.mate <= 4 && preSolver < 1000 && pre.lines[0].mate == null));
-          if (wasMistake) {
+          if (!wasMistake) stats.notMistake++;
+          else {
             const pz = await buildLine(mine, fen, first);
-            if (pz) {
+            if (!pz) stats.lineFail++;
+            else {
               stats.mined++;
               pz.ply = ply + n;
               pz.prevUci = uciOf(prev.move);
@@ -358,6 +362,7 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
     if (decisive >= 6) break;
   }
   stats.games++;
+  stats.plies += chess.history().length;
   // verification with the full net
   for (const pz of found) {
     if (Date.now() > deadline + 4 * 60e3) break;
