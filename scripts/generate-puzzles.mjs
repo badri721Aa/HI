@@ -17,17 +17,24 @@
  * Output format: [{ id, fen (solver to move), moves (UCI; [0] solver, odd = opponent), rating, themes }]
  *
  * Method (similar to lichess-puzzler):
- *  1. Noisy engine games (softmax over MultiPV 4 at depth 6–10 with per-side temperature and blunder rate),
- *     starting from random prefixes of common openings.
- *  2. Candidate = position where the side to move got a big swing from the opponent's last move.
- *     Accepted if the best move is winning (>= +250cp or mate) and unique: the second-best is >= 200cp
- *     worse AND >= 0.3 worse in win-chance terms; when the best move mates, the second must not mate.
- *     The opponent's move must have been a mistake (solver was not already winning before it).
+ *  1. Noisy engine games (lite net; softmax over MultiPV 5 at depth 6–10 with a per-side temperature and
+ *     blunder rate), starting from random 2–6 ply prefixes of common openings. Games that become lopsided
+ *     are rewound to the last balanced position and continued with a different move, so each game yields
+ *     many realistic middlegame/endgame positions.
+ *  2. At every ply, each of the mover's plausible moves (its MultiPV 5) that is a mistake by the shallow
+ *     eval (or walks into a mate) gives a candidate position for the other side. A depth-10 pre-filter,
+ *     then MultiPV 2 at depth 15: the best move must be winning (>= +250cp or mate) and unique — the
+ *     second-best is >= 200cp worse AND >= 0.3 worse in win-chance terms; when the best move mates, the
+ *     second must not mate. The move must really have been a mistake (deep eval of the position before
+ *     it: solver was not already winning, or it turned "winning" into "mate in <= 4"). Trivial equal
+ *     recaptures and positions with < 3 legal moves are discarded.
  *  3. The line is extended with the opponent's best replies while the solver's moves stay unique
  *     (max 4 solver moves). Mate-in-<=4 lines must be unique all the way to checkmate, otherwise dropped.
  *  4. Every solver step is re-checked at depth 18 with the full net; any mismatch drops the puzzle.
- *  5. Themes are tagged heuristically with chess.js; ratings come from a difficulty score mapped by rank
- *     onto 600–2400 so the buckets are roughly even.
+ *  5. Assembly: themes are tagged heuristically with chess.js; the set is balanced (all multi-move lines,
+ *     one-movers capped at 60%, mate-in-1 at 10%, forced check-escapes dropped); ratings come from a
+ *     difficulty score (length, quiet/sacrifice/check/capture, uniqueness gap, engine discovery depth...)
+ *     mapped by rank onto 600–2400 so the 200-point buckets are even.
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -83,6 +90,7 @@ class Engine {
     this.proc = spawn(process.execPath, [this.path], { stdio: ['pipe', 'pipe', 'ignore'] });
     this.waiter = null;
     readline.createInterface({ input: this.proc.stdout }).on('line', (l) => this.waiter && this.waiter(l));
+    this.proc.on('exit', () => { this.dead = true; if (this.waiter) this.waiter('bestmove (none) uciok readyok'); });
     this.multipv = 1;
   }
   send(cmd) { this.proc.stdin.write(cmd + '\n'); }
@@ -159,7 +167,10 @@ function uniqueWin(lines, minCp = 250) {
   if (!a) return { ok: false };
   if (a.mate != null && a.mate > 0) {
     if (b && b.mate != null && b.mate > 0) return { ok: false };
-    return { ok: true, mate: a.mate, gap: b ? 1 - winChances(b) : 2 };
+    const gap = b ? 1 - winChances(b) : 2;
+    // long mates are treated like big advantages: the alternative must not be crushing as well
+    if (a.mate > 4 && gap < 0.3) return { ok: false };
+    return { ok: true, mate: a.mate, gap };
   }
   if (a.mate != null || a.cp < minCp) return { ok: false };
   if (!b) return { ok: true, gap: 2 };
@@ -213,7 +224,7 @@ const OPENINGS = [
 // ---------------------------------------------------------------- game play + mining
 const seen = new Set(); // fen keys of mined / attempted candidates
 let verifiedCount = 0;
-const stats = { games: 0, plies: 0, candidates: 0, notUnique: 0, recapture: 0, notMistake: 0, lineFail: 0, mined: 0, verified: 0, rejectedVerify: 0 };
+const stats = { games: 0, plies: 0, candidates: 0, mateCand: 0, quickReject: 0, notUnique: 0, recapture: 0, notMistake: 0, lineFail: 0, mined: 0, verified: 0, rejectedVerify: 0 };
 
 function chooseMove(lines, temp, blunder) {
   if (lines.length === 1) return lines[0].move;
@@ -248,6 +259,7 @@ async function continueLine(eng, chess, moves, steps, res, u, mateMode, step) {
 
 /** Build a puzzle line from a solver-to-move fen with an initial multipv-2 analysis. */
 async function buildLine(eng, fen, first) {
+  if (new Chess(fen).moves().length < 3) return null; // (nearly) forced first move: not a puzzle
   const u = uniqueWin(first.lines);
   if (!u.ok) return null;
   const mateMode = u.mate != null && u.mate <= 4;
@@ -292,7 +304,7 @@ function isTrivialRecapture(prevMove, fen, firstUci) {
   return VAL[m.captured] <= VAL[prevMove.captured];
 }
 
-async function playGame(lane, play, mine, verifier, deadline, out) {
+async function playGame(play, mine, verifier, deadline, out) {
   const chess = new Chess();
   const line = pick(OPENINGS).split(' ');
   const n = rint(2, 6);
@@ -302,63 +314,80 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
   const temp = { w: 15 + rand() * 100, b: 15 + rand() * 100 };
   const blunder = { w: 0.02 + rand() * 0.1, b: 0.02 + rand() * 0.1 };
   await play.newGame();
-  let prev = null; // { bestCp (POV of side that moved), chosenCp, fen, move }
   let decisive = 0, lopsided = 0, rewinds = 0;
   const lastPlayed = new Map(); // fen -> uci last played from it
   const trail = []; // per played ply: { fen, absCp } — used to rewind lopsided games to a balanced position
   const banned = new Map(); // fen -> Set(uci) moves not to repeat after a rewind
-  const found = [];
   for (let ply = 0; ply < 400 && trail.length < 200 && !chess.isGameOver(); ply++) {
     if (Date.now() > deadline || verifiedCount >= TARGET) break;
     const fen = chess.fen();
     const res = await play.analyse(fen, { depth, multipv: 5 });
     if (!res.lines.length) break;
     const bestCp = toCp(res.lines[0]);
-    // ---- candidate detection (side to move = potential solver)
-    if (prev && trail.length >= 4) {
-      const solverBefore = -prev.bestCp; // solver POV before opponent's move (opponent's best)
-      const second = res.lines[1] ? toCp(res.lines[1]) : -MATE_CP;
-      const oppLost = prev.bestCp - prev.chosenCp; // how much the opponent's choice lost by its own shallow eval
-      const swing = bestCp - solverBefore;
-      const cand =
-        solverBefore < 400 &&
-        (bestCp >= 150 || oppLost >= 150) &&
-        (swing >= 120 || oppLost >= 120) &&
-        (bestCp - second >= 60 || oppLost >= 150);
-      const key = fenKey(fen);
-      if (cand && !seen.has(key)) {
+    // ---- candidate detection. Every plausible move of the side to move (its shallow MultiPV 5) that is a
+    // mistake by the shallow eval gives a candidate position for the OTHER side (the solver).
+    if (trail.length >= 3) {
+      const L = res.lines;
+      const solverBefore = -bestCp;
+      const moverMated = L[0].mate != null && L[0].mate < 0;
+      const cands = [];
+      for (const l of L) {
+        const lost = bestCp - toCp(l);
+        const mateChance = l.mate != null && l.mate < 0 && !moverMated; // walks into a mate it wasn't already facing
+        if (mateChance || (solverBefore < 400 && lost >= 150 && -toCp(l) >= 150)) cands.push({ l, mateChance, src: mateChance ? 'mate' : 'blunder' });
+      }
+      cands.sort((x, y) => (y.mateChance - x.mateChance) || (rand() - 0.5));
+      let preSolver = null; // deep eval of `fen`, solver POV (lazy)
+      let preSolverMates = false;
+      for (const { l, mateChance, src } of cands.slice(0, 3)) {
+        const after = new Chess(fen);
+        const pmove = playUci(after, l.move);
+        if (!pmove || after.isGameOver()) continue;
+        const cfen = after.fen();
+        const key = fenKey(cfen);
+        if (seen.has(key)) continue;
         seen.add(key);
         stats.candidates++;
-        const first = await mine.analyse(fen, { depth: MINE_DEPTH, multipv: 2 });
-        const u = uniqueWin(first.lines);
-        if (!u.ok) stats.notUnique++;
-        else if (isTrivialRecapture(prev.move, fen, first.lines[0].move)) stats.recapture++;
-        else {
-          // was the opponent's move a mistake? deep eval of the position before it (solver POV)
-          const pre = await mine.analyse(prev.fen, { depth: MINE_DEPTH - 1, multipv: 1 });
-          const preSolver = -toCp(pre.lines[0]);
-          const firstCp = toCp(first.lines[0]);
-          const wasMistake =
-            firstCp - preSolver >= 200 &&
-            (preSolver < 300 || (u.mate != null && u.mate <= 4 && preSolver < 1000 && pre.lines[0].mate == null));
-          if (!wasMistake) stats.notMistake++;
-          else {
-            const pz = await buildLine(mine, fen, first);
-            if (!pz) stats.lineFail++;
-            else {
-              stats.mined++;
-              pz.ply = trail.length + n;
-              pz.prevUci = uciOf(prev.move);
-              pz.preCp = preSolver;
-              found.push(pz);
-            }
-          }
+        if (mateChance) stats.mateCand++;
+        // cheap pre-filter, then the real check at MINE_DEPTH
+        const quick = await mine.analyse(cfen, { depth: 10, multipv: 2 });
+        const q = quick.lines;
+        const quickOk = q[0] && (q[0].mate > 0 || (toCp(q[0]) >= 150 && (!q[1] || toCp(q[0]) - toCp(q[1]) >= 120)));
+        const first = quickOk ? await mine.analyse(cfen, { depth: MINE_DEPTH, multipv: 2 }) : null;
+        const u = first ? uniqueWin(first.lines) : { ok: false };
+        if (!quickOk) { stats.quickReject++; continue; }
+        if (!u.ok) { stats.notUnique++; continue; }
+        if (isTrivialRecapture(pmove, cfen, first.lines[0].move)) { stats.recapture++; continue; }
+        // was the opponent's move a mistake? deep eval of the position before it (solver POV)
+        if (preSolver === null) {
+          const pre = await mine.analyse(fen, { depth: MINE_DEPTH - 1, multipv: 1 });
+          preSolver = -toCp(pre.lines[0]);
+          preSolverMates = pre.lines[0].mate != null && pre.lines[0].mate < 0;
         }
+        const firstCp = toCp(first.lines[0]);
+        const wasMistake =
+          (firstCp - preSolver >= 200 && preSolver < 300) ||
+          (u.mate != null && u.mate <= 4 && !preSolverMates); // from winning to mate
+        if (!wasMistake) { stats.notMistake++; continue; }
+        const pz = await buildLine(mine, cfen, first);
+        if (!pz) { stats.lineFail++; continue; }
+        stats.mined++;
+        stats['src_' + src] = (stats['src_' + src] || 0) + 1;
+        pz.ply = trail.length + n + 1;
+        pz.prevUci = l.move;
+        pz.preCp = preSolver;
+        // verify right away with the full net
+        const v = await verify(verifier, pz);
+        if (v) {
+          verifiedCount++;
+          stats.verified++;
+          out.write(JSON.stringify(v) + '\n');
+        } else stats.rejectedVerify++;
       }
     }
     // ---- rewind lopsided games to the last balanced position (more middlegame/endgame material per game)
-    lopsided = Math.abs(bestCp) >= 450 ? lopsided + 1 : 0;
-    if (lopsided >= 3 && rewinds < 12) {
+    lopsided = Math.abs(bestCp) >= 500 ? lopsided + 1 : 0;
+    if (lopsided >= 4 && rewinds < 12) {
       let j = trail.length - 1;
       while (j >= 0 && trail[j].absCp >= 150) j--;
       if (j >= 0) {
@@ -366,7 +395,7 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
         const bfen = chess.fen();
         if (!banned.has(bfen)) banned.set(bfen, new Set());
         banned.get(bfen).add(lastPlayed.get(bfen));
-        rewinds++; lopsided = 0; prev = null;
+        rewinds++; lopsided = 0;
         continue;
       }
     }
@@ -374,27 +403,14 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
     const ban = banned.get(fen);
     if (ban) { const f = choices.filter((l) => !ban.has(l.move)); if (f.length) choices = f; }
     const mv = chooseMove(choices, temp[chess.turn()], blunder[chess.turn()]);
-    const chosen = res.lines.find((l) => l.move === mv);
-    const move = playUci(chess, mv);
-    if (!move) break;
+    if (!playUci(chess, mv)) break;
     lastPlayed.set(fen, mv);
     trail.push({ fen, absCp: Math.abs(bestCp) });
-    prev = { bestCp, chosenCp: toCp(chosen), fen, move };
     decisive = Math.abs(bestCp) >= 1000 ? decisive + 1 : 0;
     if (decisive >= 6) break;
   }
   stats.games++;
   stats.plies += chess.history().length;
-  // verification with the full net
-  for (const pz of found) {
-    if (Date.now() > deadline + 4 * 60e3) break;
-    const v = await verify(verifier, pz);
-    if (v) {
-      verifiedCount++;
-      stats.verified++;
-      out.write(JSON.stringify(v) + '\n');
-    } else stats.rejectedVerify++;
-  }
 }
 
 async function lane(i, deadline, out) {
@@ -404,7 +420,7 @@ async function lane(i, deadline, out) {
   await Promise.all([play.init(), mine.init(), verifier.init()]);
   while (Date.now() < deadline && verifiedCount < TARGET) {
     try {
-      await playGame(i, play, mine, verifier, deadline, out);
+      await playGame(play, mine, verifier, deadline, out);
     } catch (e) {
       console.error(`lane ${i}:`, e);
     }
@@ -462,7 +478,7 @@ function tagThemes(p) {
       if (i === 0) {
         feats.check = c.inCheck();
         feats.capture = !!m.captured;
-        feats.quiet = !m.captured && !c.inCheck();
+        feats.quiet = !m.captured && !c.inCheck() && !m.promotion;
         if (m.captured && VAL[m.captured] >= 3 && before.attackers(m.to, opp).length === 0) feats.hanging = true;
       }
       // fork: moved piece attacks >= 2 valuable enemy pieces (checked on all solver moves but the last, or the only one)
@@ -501,7 +517,7 @@ function tagThemes(p) {
     if (lastCp != null) themes.add(lastCp >= 600 ? 'crushing' : 'advantage');
   }
   if (feats.fork) themes.add('fork');
-  if (feats.hanging) themes.add('hangingPiece');
+  if (feats.hanging && !feats.sacrifice && nSolver <= 2) themes.add('hangingPiece');
   if (feats.promotion) themes.add('promotion');
   if (feats.sacrifice) themes.add('sacrifice');
   if (feats.check) themes.add('check');
@@ -515,21 +531,57 @@ function tagThemes(p) {
 function difficulty(p, t, r) {
   const f = t.feats;
   const vs = p.vsteps || p.steps;
+  const c = new Chess(p.fen);
+  const legal = c.moves({ verbose: true });
+  const first = legal.find((m) => uciOf(m) === p.moves[0]);
   let d = 0;
-  d += 0.95 * (f.nSolver - 1);
-  if (t.mate && f.nSolver === 1) d -= 1.3;
-  if (f.quiet) d += 0.9;
+  d += 1.0 * (f.nSolver - 1);
+  if (t.mate && f.nSolver === 1) d -= 1.4;
+  if (t.mate && f.nSolver > 1) d -= 0.3; // forcing (checks) make mates a bit easier to calculate
+  if (f.quiet) d += 1.0;
   if (f.check) d -= 0.35;
   if (f.capture && !f.sacrifice) d -= 0.35;
   if (f.hanging) d -= 0.6;
   if (f.sacrifice) d += 0.9;
+  if (f.fork) d += 0.2;
+  // "obvious" capture: takes the most valuable piece that can be taken at all
+  const maxCap = Math.max(0, ...legal.filter((m) => m.captured).map((m) => VAL[m.captured]));
+  if (first?.captured && VAL[first.captured] >= maxCap) d -= 0.35;
+  // underpromotion / king moves / backward moves are less natural
+  if (first?.promotion && first.promotion !== 'q') d += 0.8;
+  if (first?.piece === 'k') d += 0.4;
   const gap = Math.min(1, vs[0].gap ?? 1);
   d += 1.4 * (1 - gap);
-  d += 0.09 * (vs[0].stable ?? 1); // depth at which the engine settled on the solution
-  const legal = new Chess(p.fen).moves().length;
-  d += 0.012 * legal;
+  // depth at which the engines settled on the solution (mining lite net & verification full net)
+  const stable = ((p.steps?.[0]?.stable ?? 1) + (p.vsteps?.[0]?.stable ?? 1)) / 2;
+  d += 0.1 * Math.min(stable, 16);
+  d += 0.01 * legal.length;
   d += (r() - 0.5) * 0.7;
   return d;
+}
+
+/** pick a balanced subset: all multi-move lines; cap one-movers (esp. hanging pieces) and mate-in-1 */
+function balance(list, r) {
+  const shuffled = (a) => a.map((x) => [r(), x]).sort((u, v) => u[0] - v[0]).map((e) => e[1]);
+  const multi = list.filter((x) => x.t.feats.nSolver > 1);
+  const mateIn1 = shuffled(list.filter((x) => x.t.feats.nSolver === 1 && x.t.mate));
+  const one = list.filter((x) => x.t.feats.nSolver === 1 && !x.t.mate);
+  const MAX_ONE_SHARE = Number(arg('one-move-share', 0.6));
+  // total N with: multi + oneMovers = N, oneMovers <= share*N  ->  N <= multi / (1 - share)
+  const N = Math.min(list.length, Math.floor(multi.length / (1 - MAX_ONE_SHARE)));
+  let budget = N - multi.length;
+  const m1 = mateIn1.slice(0, Math.min(mateIn1.length, Math.floor(N * 0.1), budget));
+  budget -= m1.length;
+  // prefer variety among one-movers: interesting ones first, then plain captures of hanging pieces
+  const prio = (x) => {
+    const f = x.t.feats;
+    let s = r() * 0.5;
+    if (f.quiet) s += 2; if (f.sacrifice) s += 2; if (f.fork) s += 1.5; if (f.promotion) s += 1;
+    if (f.check) s += 0.5; if (f.hanging) s -= 1;
+    return s;
+  };
+  const oneSel = one.map((x) => [prio(x), x]).sort((u, v) => v[0] - u[0]).slice(0, Math.max(0, budget)).map((e) => e[1]);
+  return [...multi, ...m1, ...oneSel];
 }
 
 function assemble() {
@@ -537,15 +589,15 @@ function assemble() {
   const raw = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const byKey = new Map();
   for (const p of raw) if (!byKey.has(fenKey(p.fen))) byKey.set(fenKey(p.fen), p);
-  let list = [...byKey.values()].map((p) => ({ p, t: tagThemes(p) }));
   const r = mulberry32(12345);
-  // balance: cap mate-in-1 share to keep variety
-  const m1 = list.filter((x) => x.t.mate && x.t.feats.nSolver === 1);
-  const capM1 = Math.floor(list.length * 0.15);
-  if (m1.length > capM1) {
-    const drop = new Set(m1.sort(() => r() - 0.5).slice(capM1));
-    list = list.filter((x) => !drop.has(x));
-  }
+  let list = [...byKey.values()].map((p) => ({ p, t: tagThemes(p) }));
+  console.log(`verified puzzles available: ${list.length}`);
+  // drop "escape the check" starts with very few options: they're forced rather than tactical
+  list = list.filter((x) => {
+    const c = new Chess(x.p.fen);
+    return !(c.inCheck() && c.moves().length <= 5);
+  });
+  list = balance(list, r);
   list.forEach((x) => (x.d = difficulty(x.p, x.t, r)));
   list.sort((a, b) => a.d - b.d);
   const N = list.length;
