@@ -299,20 +299,23 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
   for (let i = 0; i < n; i++) playUci(chess, line[i]);
   if (rand() < 0.35) chess.move(pick(chess.moves({ verbose: true })));
   const depth = rint(6, 10);
-  const temp = { w: 10 + rand() * 70, b: 10 + rand() * 70 };
-  const blunder = { w: rand() * 0.06, b: rand() * 0.06 };
+  const temp = { w: 15 + rand() * 100, b: 15 + rand() * 100 };
+  const blunder = { w: 0.02 + rand() * 0.1, b: 0.02 + rand() * 0.1 };
   await play.newGame();
   let prev = null; // { bestCp (POV of side that moved), chosenCp, fen, move }
-  let decisive = 0;
+  let decisive = 0, lopsided = 0, rewinds = 0;
+  const lastPlayed = new Map(); // fen -> uci last played from it
+  const trail = []; // per played ply: { fen, absCp } — used to rewind lopsided games to a balanced position
+  const banned = new Map(); // fen -> Set(uci) moves not to repeat after a rewind
   const found = [];
-  for (let ply = 0; ply < 220 && !chess.isGameOver(); ply++) {
+  for (let ply = 0; ply < 400 && trail.length < 200 && !chess.isGameOver(); ply++) {
     if (Date.now() > deadline || verifiedCount >= TARGET) break;
     const fen = chess.fen();
-    const res = await play.analyse(fen, { depth, multipv: 4 });
+    const res = await play.analyse(fen, { depth, multipv: 5 });
     if (!res.lines.length) break;
     const bestCp = toCp(res.lines[0]);
     // ---- candidate detection (side to move = potential solver)
-    if (prev && ply >= 4) {
+    if (prev && trail.length >= 4) {
       const solverBefore = -prev.bestCp; // solver POV before opponent's move (opponent's best)
       const second = res.lines[1] ? toCp(res.lines[1]) : -MATE_CP;
       const oppLost = prev.bestCp - prev.chosenCp; // how much the opponent's choice lost by its own shallow eval
@@ -320,8 +323,8 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
       const cand =
         solverBefore < 400 &&
         (bestCp >= 150 || oppLost >= 150) &&
-        (swing >= 150 || oppLost >= 150) &&
-        (bestCp - second >= 100 || oppLost >= 200);
+        (swing >= 120 || oppLost >= 120) &&
+        (bestCp - second >= 60 || oppLost >= 150);
       const key = fenKey(fen);
       if (cand && !seen.has(key)) {
         seen.add(key);
@@ -344,7 +347,7 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
             if (!pz) stats.lineFail++;
             else {
               stats.mined++;
-              pz.ply = ply + n;
+              pz.ply = trail.length + n;
               pz.prevUci = uciOf(prev.move);
               pz.preCp = preSolver;
               found.push(pz);
@@ -353,10 +356,29 @@ async function playGame(lane, play, mine, verifier, deadline, out) {
         }
       }
     }
-    const mv = chooseMove(res.lines, temp[chess.turn()], blunder[chess.turn()]);
+    // ---- rewind lopsided games to the last balanced position (more middlegame/endgame material per game)
+    lopsided = Math.abs(bestCp) >= 450 ? lopsided + 1 : 0;
+    if (lopsided >= 3 && rewinds < 12) {
+      let j = trail.length - 1;
+      while (j >= 0 && trail[j].absCp >= 150) j--;
+      if (j >= 0) {
+        while (trail.length > j) { chess.undo(); trail.pop(); }
+        const bfen = chess.fen();
+        if (!banned.has(bfen)) banned.set(bfen, new Set());
+        banned.get(bfen).add(lastPlayed.get(bfen));
+        rewinds++; lopsided = 0; prev = null;
+        continue;
+      }
+    }
+    let choices = res.lines;
+    const ban = banned.get(fen);
+    if (ban) { const f = choices.filter((l) => !ban.has(l.move)); if (f.length) choices = f; }
+    const mv = chooseMove(choices, temp[chess.turn()], blunder[chess.turn()]);
     const chosen = res.lines.find((l) => l.move === mv);
     const move = playUci(chess, mv);
     if (!move) break;
+    lastPlayed.set(fen, mv);
+    trail.push({ fen, absCp: Math.abs(bestCp) });
     prev = { bestCp, chosenCp: toCp(chosen), fen, move };
     decisive = Math.abs(bestCp) >= 1000 ? decisive + 1 : 0;
     if (decisive >= 6) break;

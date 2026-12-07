@@ -3,6 +3,15 @@
 -- Authoritative clock + state lives here. Move legality is checked by the
 -- `chess-move` edge function (chess.js) which calls chess_apply_move with
 -- the service role. Every other action is a SECURITY DEFINER RPC.
+--
+-- Safe to re-run (idempotent). Verified against a local Postgres 16 +
+-- pg_cron 1.6 with scripts/chess-tests/run.sh.
+--
+-- Clock model: the side to move's remaining time is
+--   (white_ms | black_ms) - (now - turn_started_at)
+-- and only runs once ply >= 2. Each side has 30 s to play its first move or
+-- the game is aborted. A player whose *_seen_at is more than 20 s old loses
+-- by abandonment (both gone = draw). pg_cron sweeps every 5 s.
 -- ============================================================
 
 CREATE EXTENSION IF NOT EXISTS pg_cron;
@@ -154,6 +163,23 @@ CREATE POLICY chess_messages_select ON public.chess_messages FOR SELECT
   USING (EXISTS (SELECT 1 FROM public.chess_games g
                  WHERE g.id = game_id AND auth.uid() IN (g.white_id, g.black_id)));
 
+-- Table privileges: Supabase grants ALL on new public tables to anon and
+-- authenticated by default. RLS already blocks writes (no write policies),
+-- but strip write privileges too so TRUNCATE (not covered by RLS) and any
+-- future permissive policy cannot open a hole.
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+  ON public.chess_players, public.friendships, public.chess_games,
+     public.chess_seeks, public.chess_challenges, public.chess_messages
+  FROM anon, authenticated;
+GRANT SELECT
+  ON public.chess_players, public.friendships, public.chess_games,
+     public.chess_seeks, public.chess_challenges, public.chess_messages
+  TO anon, authenticated;
+GRANT ALL
+  ON public.chess_players, public.friendships, public.chess_games,
+     public.chess_seeks, public.chess_challenges, public.chess_messages
+  TO service_role;
+
 -- ============================================================
 -- Realtime
 -- ============================================================
@@ -180,6 +206,13 @@ RETURNS text LANGUAGE sql IMMUTABLE AS $$
     WHEN p_initial_ms + 40 * p_increment_ms < 480000  THEN 'blitz'
     WHEN p_initial_ms + 40 * p_increment_ms < 1500000 THEN 'rapid'
     ELSE 'classical' END
+$$;
+
+-- Milliseconds since p_since (transaction time), never negative. bigint so a
+-- game left unresolved for weeks cannot overflow int and wedge the sweeper.
+CREATE OR REPLACE FUNCTION public.chess_elapsed_ms(p_since timestamptz)
+RETURNS bigint LANGUAGE sql STABLE AS $$
+  SELECT GREATEST(0, floor(EXTRACT(EPOCH FROM (now() - p_since)) * 1000))::bigint
 $$;
 
 CREATE OR REPLACE FUNCTION public.chess_ensure_player(p_user uuid)
@@ -217,6 +250,12 @@ BEGIN
   RETURN length(pieces) = 0 OR (length(pieces) = 1 AND lower(pieces) IN ('n','b'));
 END $$;
 
+CREATE OR REPLACE FUNCTION public.chess_in_active_game(p_user uuid)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT EXISTS (SELECT 1 FROM public.chess_games
+                 WHERE status = 'active' AND (white_id = p_user OR black_id = p_user))
+$$;
+
 -- Create a game between two users (colors fixed), with rating snapshot.
 CREATE OR REPLACE FUNCTION public.chess_create_game(
   p_white uuid, p_black uuid, p_initial_ms int, p_increment_ms int, p_rated boolean
@@ -231,26 +270,29 @@ BEGIN
     (white_id, black_id, rated, speed, initial_ms, increment_ms, white_ms, black_ms,
      white_rating, black_rating, turn_started_at, white_seen_at, black_seen_at)
   VALUES
-    (p_white, p_black, p_rated, v_speed, p_initial_ms, p_increment_ms, p_initial_ms, p_initial_ms,
+    (p_white, p_black, COALESCE(p_rated, false), v_speed, p_initial_ms, p_increment_ms, p_initial_ms, p_initial_ms,
      public.chess_player_rating(p_white, v_speed), public.chess_player_rating(p_black, v_speed),
      now(), now(), now())
   RETURNING id INTO v_id;
   RETURN v_id;
 END $$;
 
--- Finish a game (row must already be locked by caller). Updates ratings + stats.
+-- Finish a game. p_result NULL = abort (no rating / stats change).
+-- Charges the running clock to the side to move, updates ratings + W/L/D.
 CREATE OR REPLACE FUNCTION public.chess_finish(p_game_id uuid, p_result text, p_termination text)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   g public.chess_games%ROWTYPE;
   v_score numeric;      -- white's score
-  v_exp numeric;
+  v_exp numeric;        -- white's expected score
+  v_rw int; v_rb int;   -- current ratings
+  v_gw int; v_gb int;   -- rated games played in this speed
   v_kw int; v_kb int;
-  v_gw int; v_gb int;
-  v_dw int := 0; v_db int := 0;
+  v_dw int; v_db int;
+  v_elapsed bigint;
 BEGIN
-  SELECT * INTO g FROM public.chess_games WHERE id = p_game_id;
-  IF g.status <> 'active' THEN RETURN; END IF;
+  SELECT * INTO g FROM public.chess_games WHERE id = p_game_id FOR UPDATE;
+  IF NOT FOUND OR g.status <> 'active' THEN RETURN; END IF;
 
   IF p_result IS NULL THEN
     UPDATE public.chess_games SET status = 'aborted', termination = 'aborted', ended_at = now(),
@@ -258,19 +300,37 @@ BEGIN
     WHERE id = p_game_id;
     RETURN;
   END IF;
+  IF p_result NOT IN ('1-0','0-1','1/2-1/2') THEN RAISE EXCEPTION 'Invalid result'; END IF;
+
+  -- Stop the clock: charge the side to move for the time it has used.
+  IF g.ply >= 2 THEN
+    v_elapsed := public.chess_elapsed_ms(g.turn_started_at);
+    IF g.ply % 2 = 0 THEN g.white_ms := GREATEST(0, g.white_ms - v_elapsed);
+    ELSE                  g.black_ms := GREATEST(0, g.black_ms - v_elapsed);
+    END IF;
+  END IF;
 
   IF g.rated THEN
+    EXECUTE format('SELECT %I, %I FROM public.chess_players WHERE id = $1 FOR UPDATE',
+                   'rating_' || g.speed, 'games_' || g.speed)
+      INTO v_rw, v_gw USING g.white_id;
+    EXECUTE format('SELECT %I, %I FROM public.chess_players WHERE id = $1 FOR UPDATE',
+                   'rating_' || g.speed, 'games_' || g.speed)
+      INTO v_rb, v_gb USING g.black_id;
     v_score := CASE p_result WHEN '1-0' THEN 1 WHEN '0-1' THEN 0 ELSE 0.5 END;
-    v_exp := 1 / (1 + power(10::numeric, (g.black_rating - g.white_rating) / 400.0));
-    EXECUTE format('SELECT games_%s FROM public.chess_players WHERE id = $1', g.speed) INTO v_gw USING g.white_id;
-    EXECUTE format('SELECT games_%s FROM public.chess_players WHERE id = $1', g.speed) INTO v_gb USING g.black_id;
-    v_kw := CASE WHEN v_gw < 20 THEN 40 ELSE 20 END;
+    -- Expectation from the ratings both players had when the game started.
+    v_exp := 1 / (1 + power(10::numeric,
+               (COALESCE(g.black_rating, v_rb) - COALESCE(g.white_rating, v_rw)) / 400.0));
+    v_kw := CASE WHEN v_gw < 20 THEN 40 ELSE 20 END;   -- provisional players move faster
     v_kb := CASE WHEN v_gb < 20 THEN 40 ELSE 20 END;
-    v_dw := round(v_kw * (v_score - v_exp));
-    v_db := round(v_kb * ((1 - v_score) - (1 - v_exp)));
-    EXECUTE format('UPDATE public.chess_players SET rating_%1$s = GREATEST(100, rating_%1$s + $2), games_%1$s = games_%1$s + 1 WHERE id = $1', g.speed)
+    -- Diffs are what is actually applied (rating floor 100).
+    v_dw := GREATEST(100, v_rw + round(v_kw * (v_score - v_exp))::int) - v_rw;
+    v_db := GREATEST(100, v_rb + round(v_kb * ((1 - v_score) - (1 - v_exp)))::int) - v_rb;
+    EXECUTE format('UPDATE public.chess_players SET %1$I = %1$I + $2, %2$I = %2$I + 1 WHERE id = $1',
+                   'rating_' || g.speed, 'games_' || g.speed)
       USING g.white_id, v_dw;
-    EXECUTE format('UPDATE public.chess_players SET rating_%1$s = GREATEST(100, rating_%1$s + $2), games_%1$s = games_%1$s + 1 WHERE id = $1', g.speed)
+    EXECUTE format('UPDATE public.chess_players SET %1$I = %1$I + $2, %2$I = %2$I + 1 WHERE id = $1',
+                   'rating_' || g.speed, 'games_' || g.speed)
       USING g.black_id, v_db;
   END IF;
 
@@ -287,26 +347,26 @@ BEGIN
 
   UPDATE public.chess_games SET
     status = 'finished', result = p_result, termination = p_termination, ended_at = now(),
+    white_ms = g.white_ms, black_ms = g.black_ms,
     white_rating_diff = CASE WHEN g.rated THEN v_dw END,
     black_rating_diff = CASE WHEN g.rated THEN v_db END,
     draw_offer = NULL, takeback_offer = NULL, version = version + 1
   WHERE id = p_game_id;
 END $$;
 
--- Resolve clock flag / abandonment / first-move abort for a locked game.
--- Returns true if the game ended.
+-- Resolve clock flag / abandonment / first-move abort. Returns true if the game ended.
 CREATE OR REPLACE FUNCTION public.chess_check_game(p_game_id uuid)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   g public.chess_games%ROWTYPE;
   v_white_turn boolean;
-  v_elapsed int;
-  v_left int;
+  v_elapsed bigint;
+  v_stale timestamptz := now() - interval '20 seconds';
 BEGIN
-  SELECT * INTO g FROM public.chess_games WHERE id = p_game_id;
-  IF g.status <> 'active' THEN RETURN false; END IF;
+  SELECT * INTO g FROM public.chess_games WHERE id = p_game_id FOR UPDATE;
+  IF NOT FOUND OR g.status <> 'active' THEN RETURN false; END IF;
   v_white_turn := g.ply % 2 = 0;
-  v_elapsed := (EXTRACT(EPOCH FROM (now() - g.turn_started_at)) * 1000)::int;
+  v_elapsed := public.chess_elapsed_ms(g.turn_started_at);
 
   -- First moves: 30s to make your first move, otherwise the game is aborted.
   IF g.ply < 2 THEN
@@ -317,29 +377,23 @@ BEGIN
     RETURN false;
   END IF;
 
-  -- Flag
-  v_left := CASE WHEN v_white_turn THEN g.white_ms ELSE g.black_ms END - v_elapsed;
-  IF v_left <= 0 THEN
-    UPDATE public.chess_games SET
-      white_ms = CASE WHEN v_white_turn THEN 0 ELSE white_ms END,
-      black_ms = CASE WHEN v_white_turn THEN black_ms ELSE 0 END
-    WHERE id = p_game_id;
-    IF public.chess_cannot_mate(g.fen, NOT v_white_turn) THEN
-      PERFORM public.chess_finish(p_game_id, '1/2-1/2', 'timeout');
-    ELSE
-      PERFORM public.chess_finish(p_game_id, CASE WHEN v_white_turn THEN '0-1' ELSE '1-0' END, 'timeout');
-    END IF;
+  -- Flag (a side that cannot mate cannot win on time → draw)
+  IF (CASE WHEN v_white_turn THEN g.white_ms ELSE g.black_ms END) - v_elapsed <= 0 THEN
+    PERFORM public.chess_finish(p_game_id,
+      CASE WHEN public.chess_cannot_mate(g.fen, NOT v_white_turn) THEN '1/2-1/2'
+           WHEN v_white_turn THEN '0-1' ELSE '1-0' END,
+      'timeout');
     RETURN true;
   END IF;
 
   -- Abandonment: a player silent for 20s+ loses (both gone → draw).
-  IF g.white_seen_at < now() - interval '20 seconds' AND g.black_seen_at < now() - interval '20 seconds' THEN
+  IF g.white_seen_at < v_stale AND g.black_seen_at < v_stale THEN
     PERFORM public.chess_finish(p_game_id, '1/2-1/2', 'abandon');
     RETURN true;
-  ELSIF g.white_seen_at < now() - interval '20 seconds' THEN
+  ELSIF g.white_seen_at < v_stale THEN
     PERFORM public.chess_finish(p_game_id, '0-1', 'abandon');
     RETURN true;
-  ELSIF g.black_seen_at < now() - interval '20 seconds' THEN
+  ELSIF g.black_seen_at < v_stale THEN
     PERFORM public.chess_finish(p_game_id, '1-0', 'abandon');
     RETURN true;
   END IF;
@@ -351,9 +405,10 @@ CREATE OR REPLACE FUNCTION public.chess_lock_my_game(p_game_id uuid)
 RETURNS public.chess_games LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE g public.chess_games%ROWTYPE;
 BEGIN
+  IF auth.uid() IS NULL THEN RAISE EXCEPTION 'Sign in first'; END IF;
   SELECT * INTO g FROM public.chess_games WHERE id = p_game_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Game not found'; END IF;
-  IF auth.uid() IS NULL OR auth.uid() NOT IN (g.white_id, g.black_id) THEN
+  IF auth.uid() NOT IN (g.white_id, g.black_id) THEN
     RAISE EXCEPTION 'Not a player in this game';
   END IF;
   RETURN g;
@@ -369,61 +424,65 @@ CREATE OR REPLACE FUNCTION public.chess_apply_move(
 DECLARE
   g public.chess_games%ROWTYPE;
   v_white_turn boolean;
-  v_server_ms int;
-  v_charged int;
-  v_left int;
+  v_server_ms bigint;
+  v_charged bigint;
+  v_inc int;
 BEGIN
+  IF p_user IS NULL OR p_uci IS NULL OR p_san IS NULL OR p_fen IS NULL THEN
+    RETURN jsonb_build_object('error', 'bad_request');
+  END IF;
+  IF p_result IS NOT NULL AND p_result NOT IN ('1-0','0-1','1/2-1/2') THEN
+    RETURN jsonb_build_object('error', 'bad_request');
+  END IF;
+
   SELECT * INTO g FROM public.chess_games WHERE id = p_game_id FOR UPDATE;
   IF NOT FOUND THEN RETURN jsonb_build_object('error', 'not_found'); END IF;
   IF g.status <> 'active' THEN RETURN jsonb_build_object('error', 'game_over', 'game', to_jsonb(g)); END IF;
-  IF g.ply <> p_ply THEN RETURN jsonb_build_object('error', 'stale', 'game', to_jsonb(g)); END IF;
+  IF g.ply IS DISTINCT FROM p_ply THEN RETURN jsonb_build_object('error', 'stale', 'game', to_jsonb(g)); END IF;
 
   v_white_turn := g.ply % 2 = 0;
-  IF (v_white_turn AND p_user <> g.white_id) OR (NOT v_white_turn AND p_user <> g.black_id) THEN
+  IF p_user IS DISTINCT FROM (CASE WHEN v_white_turn THEN g.white_id ELSE g.black_id END) THEN
     RETURN jsonb_build_object('error', 'not_your_turn', 'game', to_jsonb(g));
   END IF;
 
-  -- Clock: first two plies are free. Afterwards charge the client's measured
-  -- think time, but never credit more than 500 ms of network lag per move.
-  v_server_ms := GREATEST(0, (EXTRACT(EPOCH FROM (now() - g.turn_started_at)) * 1000)::int);
+  v_server_ms := public.chess_elapsed_ms(g.turn_started_at);
   IF g.ply < 2 THEN
-    v_charged := 0;
-  ELSE
-    v_charged := GREATEST(LEAST(v_server_ms, GREATEST(COALESCE(p_client_ms, v_server_ms), 0)), v_server_ms - 500, 0);
-    v_left := CASE WHEN v_white_turn THEN g.white_ms ELSE g.black_ms END - v_charged;
-    IF v_left <= 0 THEN
-      PERFORM public.chess_check_game(p_game_id);
+    -- First two plies are free, but each side only has 30s to make them.
+    IF v_server_ms > 30000 THEN
+      PERFORM public.chess_finish(p_game_id, NULL, 'aborted');
       SELECT * INTO g FROM public.chess_games WHERE id = p_game_id;
-      IF g.status = 'active' THEN
-        -- lag credit saved them from the server-side flag; still out of time
-        UPDATE public.chess_games SET
-          white_ms = CASE WHEN v_white_turn THEN 0 ELSE white_ms END,
-          black_ms = CASE WHEN v_white_turn THEN black_ms ELSE 0 END
-        WHERE id = p_game_id;
-        IF public.chess_cannot_mate(g.fen, NOT v_white_turn) THEN
-          PERFORM public.chess_finish(p_game_id, '1/2-1/2', 'timeout');
-        ELSE
-          PERFORM public.chess_finish(p_game_id, CASE WHEN v_white_turn THEN '0-1' ELSE '1-0' END, 'timeout');
-        END IF;
-        SELECT * INTO g FROM public.chess_games WHERE id = p_game_id;
-      END IF;
+      RETURN jsonb_build_object('error', 'game_over', 'game', to_jsonb(g));
+    END IF;
+    v_charged := 0;
+    v_inc := 0;
+  ELSE
+    -- Charge the client's measured think time, but never credit more than
+    -- 500 ms of network lag per move: greatest(least(server, client), server - 500, 0).
+    v_charged := GREATEST(LEAST(v_server_ms, COALESCE(p_client_ms, v_server_ms)), v_server_ms - 500, 0);
+    IF (CASE WHEN v_white_turn THEN g.white_ms ELSE g.black_ms END) - v_charged <= 0 THEN
+      PERFORM public.chess_finish(p_game_id,
+        CASE WHEN public.chess_cannot_mate(g.fen, NOT v_white_turn) THEN '1/2-1/2'
+             WHEN v_white_turn THEN '0-1' ELSE '1-0' END,
+        'timeout');
+      SELECT * INTO g FROM public.chess_games WHERE id = p_game_id;
       RETURN jsonb_build_object('error', 'flagged', 'game', to_jsonb(g));
     END IF;
+    v_inc := g.increment_ms;
   END IF;
 
   UPDATE public.chess_games SET
     moves      = array_append(moves, p_uci),
     sans       = array_append(sans, p_san),
     fens       = array_append(fens, p_fen),
-    move_times = array_append(move_times, v_charged),
+    move_times = array_append(move_times, v_charged::int),
     fen        = p_fen,
     ply        = ply + 1,
-    white_ms   = CASE WHEN v_white_turn THEN white_ms - v_charged + CASE WHEN g.ply >= 2 THEN increment_ms ELSE 0 END ELSE white_ms END,
-    black_ms   = CASE WHEN v_white_turn THEN black_ms ELSE black_ms - v_charged + CASE WHEN g.ply >= 2 THEN increment_ms ELSE 0 END END,
+    white_ms   = CASE WHEN v_white_turn THEN white_ms - v_charged::int + v_inc ELSE white_ms END,
+    black_ms   = CASE WHEN v_white_turn THEN black_ms ELSE black_ms - v_charged::int + v_inc END,
     turn_started_at = now(),
     white_seen_at = CASE WHEN v_white_turn THEN now() ELSE white_seen_at END,
     black_seen_at = CASE WHEN v_white_turn THEN black_seen_at ELSE now() END,
-    draw_offer = CASE WHEN draw_offer = p_user THEN draw_offer ELSE NULL END,  -- moving declines a pending offer
+    draw_offer = CASE WHEN draw_offer = p_user THEN draw_offer END,  -- moving declines the opponent's offer
     takeback_offer = NULL,
     version = version + 1
   WHERE id = p_game_id;
@@ -475,6 +534,7 @@ DECLARE g public.chess_games%ROWTYPE;
 BEGIN
   g := public.chess_lock_my_game(p_game_id);
   IF g.status <> 'active' THEN RETURN; END IF;
+  IF public.chess_check_game(p_game_id) THEN RETURN; END IF;  -- flag / abandonment already decided it
   IF g.ply < 2 THEN
     PERFORM public.chess_finish(p_game_id, NULL, 'aborted');
   ELSE
@@ -498,6 +558,10 @@ RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE g public.chess_games%ROWTYPE;
 BEGIN
   g := public.chess_lock_my_game(p_game_id);
+  IF p_kind IN ('draw','takeback') AND g.status = 'active' THEN
+    IF public.chess_check_game(p_game_id) THEN RETURN; END IF;  -- game just ended on time / abandonment
+  END IF;
+
   IF p_kind = 'draw' THEN
     IF g.status <> 'active' OR g.ply < 2 THEN RAISE EXCEPTION 'Cannot offer a draw now'; END IF;
     IF g.draw_offer IS NOT NULL AND g.draw_offer <> auth.uid() THEN
@@ -506,7 +570,8 @@ BEGIN
     END IF;
     UPDATE public.chess_games SET draw_offer = auth.uid(), version = version + 1 WHERE id = p_game_id;
   ELSIF p_kind = 'takeback' THEN
-    IF g.status <> 'active' OR g.ply = 0 THEN RAISE EXCEPTION 'Nothing to take back'; END IF;
+    IF g.status <> 'active' THEN RAISE EXCEPTION 'Nothing to take back'; END IF;
+    -- white needs at least one own move on the board (ply >= 1), black too (ply >= 2)
     IF (auth.uid() = g.white_id AND g.ply < 1) OR (auth.uid() = g.black_id AND g.ply < 2) THEN
       RAISE EXCEPTION 'Nothing to take back';
     END IF;
@@ -514,7 +579,7 @@ BEGIN
   ELSIF p_kind = 'rematch' THEN
     IF g.status = 'active' OR g.rematch_game_id IS NOT NULL THEN RAISE EXCEPTION 'Cannot offer a rematch now'; END IF;
     IF g.rematch_offer IS NOT NULL AND g.rematch_offer <> auth.uid() THEN
-      PERFORM public.chess_respond(p_game_id, 'rematch', true);
+      PERFORM public.chess_respond(p_game_id, 'rematch', true);  -- mutual offer = accept
       RETURN;
     END IF;
     UPDATE public.chess_games SET rematch_offer = auth.uid(), version = version + 1 WHERE id = p_game_id;
@@ -531,15 +596,17 @@ DECLARE
   v_offer uuid;
   v_undo int;
   v_new uuid;
-  v_prev_fen text;
+  v_new_ply int;
+  v_elapsed bigint;
 BEGIN
   g := public.chess_lock_my_game(p_game_id);
+  IF p_kind NOT IN ('draw','takeback','rematch') THEN RAISE EXCEPTION 'Unknown offer kind'; END IF;
   v_offer := CASE p_kind WHEN 'draw' THEN g.draw_offer WHEN 'takeback' THEN g.takeback_offer
-                         WHEN 'rematch' THEN g.rematch_offer END;
+                         ELSE g.rematch_offer END;
   IF v_offer IS NULL THEN RETURN NULL; END IF;
 
   -- Offerer withdrawing, or recipient declining
-  IF v_offer = auth.uid() OR NOT p_accept THEN
+  IF v_offer = auth.uid() OR NOT COALESCE(p_accept, false) THEN
     UPDATE public.chess_games SET
       draw_offer     = CASE WHEN p_kind = 'draw' THEN NULL ELSE draw_offer END,
       takeback_offer = CASE WHEN p_kind = 'takeback' THEN NULL ELSE takeback_offer END,
@@ -549,29 +616,45 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  IF p_kind = 'draw' THEN
+  IF p_kind IN ('draw','takeback') THEN
     IF g.status <> 'active' THEN RETURN NULL; END IF;
+    IF public.chess_check_game(p_game_id) THEN RETURN NULL; END IF;  -- flag first
+  END IF;
+
+  IF p_kind = 'draw' THEN
     PERFORM public.chess_finish(p_game_id, '1/2-1/2', 'agreement');
   ELSIF p_kind = 'takeback' THEN
-    IF g.status <> 'active' THEN RETURN NULL; END IF;
     -- Undo the offerer's last move: 1 ply if it's now the accepter's turn, else 2.
     v_undo := CASE WHEN (g.ply % 2 = 0) = (v_offer = g.black_id) THEN 1 ELSE 2 END;
     v_undo := LEAST(v_undo, g.ply);
-    v_prev_fen := CASE WHEN g.ply - v_undo = 0 THEN g.initial_fen ELSE g.fens[g.ply - v_undo] END;
+    v_new_ply := g.ply - v_undo;
+    -- The side to move pays for the time it already spent before the takeback.
+    IF g.ply >= 2 THEN
+      v_elapsed := public.chess_elapsed_ms(g.turn_started_at);
+      IF g.ply % 2 = 0 THEN g.white_ms := GREATEST(1, g.white_ms - v_elapsed);
+      ELSE                  g.black_ms := GREATEST(1, g.black_ms - v_elapsed);
+      END IF;
+    END IF;
     UPDATE public.chess_games SET
-      moves      = moves[1:ply - v_undo],
-      sans       = sans[1:ply - v_undo],
-      fens       = fens[1:ply - v_undo],
-      move_times = move_times[1:ply - v_undo],
-      fen        = v_prev_fen,
-      ply        = ply - v_undo,
+      moves      = moves[1:v_new_ply],
+      sans       = sans[1:v_new_ply],
+      fens       = fens[1:v_new_ply],
+      move_times = move_times[1:v_new_ply],
+      fen        = CASE WHEN v_new_ply = 0 THEN initial_fen ELSE fens[v_new_ply] END,
+      ply        = v_new_ply,
+      white_ms   = g.white_ms,
+      black_ms   = g.black_ms,
       turn_started_at = now(),
       takeback_offer = NULL, draw_offer = NULL,
       version = version + 1
     WHERE id = p_game_id;
-  ELSIF p_kind = 'rematch' THEN
+  ELSE  -- rematch
     IF g.status = 'active' OR g.rematch_game_id IS NOT NULL THEN RETURN g.rematch_game_id; END IF;
+    IF public.chess_in_active_game(g.white_id) OR public.chess_in_active_game(g.black_id) THEN
+      RAISE EXCEPTION 'A player is already in another game';
+    END IF;
     v_new := public.chess_create_game(g.black_id, g.white_id, g.initial_ms, g.increment_ms, g.rated);
+    DELETE FROM public.chess_seeks WHERE user_id IN (g.white_id, g.black_id);
     UPDATE public.chess_games SET rematch_game_id = v_new, rematch_offer = NULL, version = version + 1
     WHERE id = p_game_id;
     RETURN v_new;
@@ -584,6 +667,7 @@ CREATE OR REPLACE FUNCTION public.chess_seek(p_initial_ms int, p_increment_ms in
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   v_me uuid := auth.uid();
+  v_rated boolean := COALESCE(p_rated, false);
   v_speed text;
   v_rating int;
   s public.chess_seeks%ROWTYPE;
@@ -592,7 +676,10 @@ DECLARE
 BEGIN
   IF v_me IS NULL THEN RAISE EXCEPTION 'Sign in to play'; END IF;
   PERFORM public.chess_validate_tc(p_initial_ms, p_increment_ms);
-  IF EXISTS (SELECT 1 FROM public.chess_games WHERE status = 'active' AND v_me IN (white_id, black_id)) THEN
+  -- Serialise pairing so two players seeking at the same instant always meet
+  -- (without this each transaction would miss the other's uncommitted seek).
+  PERFORM pg_advisory_xact_lock(hashtext('public.chess_seek'));
+  IF public.chess_in_active_game(v_me) THEN
     RAISE EXCEPTION 'You already have a game in progress';
   END IF;
   PERFORM public.chess_ensure_player(v_me);
@@ -603,22 +690,23 @@ BEGIN
 
   SELECT * INTO s FROM public.chess_seeks
   WHERE game_id IS NULL AND user_id <> v_me
-    AND initial_ms = p_initial_ms AND increment_ms = p_increment_ms AND rated = p_rated
+    AND initial_ms = p_initial_ms AND increment_ms = p_increment_ms AND rated = v_rated
+    AND NOT public.chess_in_active_game(user_id)
   ORDER BY abs(rating - v_rating), created_at
   LIMIT 1 FOR UPDATE SKIP LOCKED;
 
   IF FOUND THEN
     IF random() < 0.5 THEN
-      v_game := public.chess_create_game(v_me, s.user_id, p_initial_ms, p_increment_ms, p_rated);
+      v_game := public.chess_create_game(v_me, s.user_id, p_initial_ms, p_increment_ms, v_rated);
     ELSE
-      v_game := public.chess_create_game(s.user_id, v_me, p_initial_ms, p_increment_ms, p_rated);
+      v_game := public.chess_create_game(s.user_id, v_me, p_initial_ms, p_increment_ms, v_rated);
     END IF;
     UPDATE public.chess_seeks SET game_id = v_game WHERE id = s.id;
     RETURN jsonb_build_object('status', 'matched', 'game_id', v_game);
   END IF;
 
   INSERT INTO public.chess_seeks (user_id, initial_ms, increment_ms, rated, rating)
-  VALUES (v_me, p_initial_ms, p_increment_ms, p_rated, v_rating)
+  VALUES (v_me, p_initial_ms, p_increment_ms, v_rated, v_rating)
   RETURNING id INTO v_seek;
   RETURN jsonb_build_object('status', 'waiting', 'seek_id', v_seek);
 END $$;
@@ -654,17 +742,22 @@ $$;
 CREATE OR REPLACE FUNCTION public.chess_challenge_create(
   p_to uuid, p_initial_ms int, p_increment_ms int, p_rated boolean, p_color text
 ) RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-DECLARE v_id uuid;
+DECLARE
+  v_id uuid;
+  v_color text := COALESCE(p_color, 'random');
 BEGIN
   IF auth.uid() IS NULL THEN RAISE EXCEPTION 'Sign in to play'; END IF;
   IF p_to = auth.uid() THEN RAISE EXCEPTION 'You cannot challenge yourself'; END IF;
+  IF p_to IS NOT NULL AND NOT EXISTS (SELECT 1 FROM auth.users WHERE id = p_to) THEN
+    RAISE EXCEPTION 'User not found';
+  END IF;
   PERFORM public.chess_validate_tc(p_initial_ms, p_increment_ms);
-  IF p_color NOT IN ('white','black','random') THEN RAISE EXCEPTION 'Invalid color'; END IF;
+  IF v_color NOT IN ('white','black','random') THEN RAISE EXCEPTION 'Invalid color'; END IF;
   -- one pending challenge per (from, to)
   UPDATE public.chess_challenges SET status = 'cancelled'
   WHERE from_id = auth.uid() AND status = 'pending' AND to_id IS NOT DISTINCT FROM p_to;
   INSERT INTO public.chess_challenges (from_id, to_id, initial_ms, increment_ms, rated, color)
-  VALUES (auth.uid(), p_to, p_initial_ms, p_increment_ms, COALESCE(p_rated, false), p_color)
+  VALUES (auth.uid(), p_to, p_initial_ms, p_increment_ms, COALESCE(p_rated, false), v_color)
   RETURNING id INTO v_id;
   RETURN v_id;
 END $$;
@@ -673,27 +766,32 @@ CREATE OR REPLACE FUNCTION public.chess_challenge_accept(p_id uuid)
 RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE
   c public.chess_challenges%ROWTYPE;
+  v_me uuid := auth.uid();
   v_game uuid;
   v_white_is_from boolean;
 BEGIN
+  IF v_me IS NULL THEN RAISE EXCEPTION 'Sign in to play'; END IF;
   SELECT * INTO c FROM public.chess_challenges WHERE id = p_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Challenge not found'; END IF;
-  IF c.status = 'accepted' THEN RETURN c.game_id; END IF;
-  IF c.status <> 'pending' THEN RAISE EXCEPTION 'Challenge is no longer available'; END IF;
-  IF c.created_at < now() - interval '1 day' THEN
-    UPDATE public.chess_challenges SET status = 'expired' WHERE id = p_id;
-    RAISE EXCEPTION 'Challenge expired';
+  IF c.status = 'accepted' THEN
+    IF v_me IN (c.from_id, c.to_id) THEN RETURN c.game_id; END IF;  -- idempotent for the two players
+    RAISE EXCEPTION 'Challenge is no longer available';
   END IF;
-  IF auth.uid() IS NULL OR auth.uid() = c.from_id THEN RAISE EXCEPTION 'You cannot accept this challenge'; END IF;
-  IF c.to_id IS NOT NULL AND c.to_id <> auth.uid() THEN RAISE EXCEPTION 'This challenge is for someone else'; END IF;
+  IF c.status <> 'pending' THEN RAISE EXCEPTION 'Challenge is no longer available'; END IF;
+  IF c.created_at < now() - interval '1 day' THEN RAISE EXCEPTION 'Challenge expired'; END IF;
+  IF v_me = c.from_id THEN RAISE EXCEPTION 'You cannot accept your own challenge'; END IF;
+  IF c.to_id IS NOT NULL AND c.to_id <> v_me THEN RAISE EXCEPTION 'This challenge is for someone else'; END IF;
+  IF public.chess_in_active_game(v_me) THEN RAISE EXCEPTION 'You already have a game in progress'; END IF;
+  IF public.chess_in_active_game(c.from_id) THEN RAISE EXCEPTION 'Your opponent is in another game right now'; END IF;
 
   v_white_is_from := CASE c.color WHEN 'white' THEN true WHEN 'black' THEN false ELSE random() < 0.5 END;
   IF v_white_is_from THEN
-    v_game := public.chess_create_game(c.from_id, auth.uid(), c.initial_ms, c.increment_ms, c.rated);
+    v_game := public.chess_create_game(c.from_id, v_me, c.initial_ms, c.increment_ms, c.rated);
   ELSE
-    v_game := public.chess_create_game(auth.uid(), c.from_id, c.initial_ms, c.increment_ms, c.rated);
+    v_game := public.chess_create_game(v_me, c.from_id, c.initial_ms, c.increment_ms, c.rated);
   END IF;
-  UPDATE public.chess_challenges SET status = 'accepted', game_id = v_game, to_id = COALESCE(to_id, auth.uid())
+  DELETE FROM public.chess_seeks WHERE user_id IN (c.from_id, v_me);
+  UPDATE public.chess_challenges SET status = 'accepted', game_id = v_game, to_id = COALESCE(to_id, v_me)
   WHERE id = p_id;
   RETURN v_game;
 END $$;
@@ -704,46 +802,57 @@ RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
   WHERE id = p_id AND status = 'pending' AND (from_id = auth.uid() OR to_id = auth.uid())
 $$;
 
--- In-game chat
+-- In-game chat (players only; max 5 messages per 10 s)
 CREATE OR REPLACE FUNCTION public.chess_send_message(p_game_id uuid, p_body text)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-DECLARE g public.chess_games%ROWTYPE;
+DECLARE
+  g public.chess_games%ROWTYPE;
+  v_body text := left(btrim(COALESCE(p_body, '')), 300);
 BEGIN
   SELECT * INTO g FROM public.chess_games WHERE id = p_game_id;
   IF NOT FOUND OR auth.uid() IS NULL OR auth.uid() NOT IN (g.white_id, g.black_id) THEN
     RAISE EXCEPTION 'Not a player in this game';
   END IF;
-  INSERT INTO public.chess_messages (game_id, user_id, body) VALUES (p_game_id, auth.uid(), left(trim(p_body), 300));
+  IF v_body = '' THEN RAISE EXCEPTION 'Message is empty'; END IF;
+  IF (SELECT count(*) FROM public.chess_messages
+      WHERE game_id = p_game_id AND user_id = auth.uid() AND created_at > now() - interval '10 seconds') >= 5 THEN
+    RAISE EXCEPTION 'Slow down a little';
+  END IF;
+  INSERT INTO public.chess_messages (game_id, user_id, body) VALUES (p_game_id, auth.uid(), v_body);
 END $$;
 
 -- Friends
 CREATE OR REPLACE FUNCTION public.friend_request(p_target uuid)
 RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-DECLARE f public.friendships%ROWTYPE;
+DECLARE
+  f public.friendships%ROWTYPE;
+  v_id uuid;
 BEGIN
   IF auth.uid() IS NULL THEN RAISE EXCEPTION 'Sign in first'; END IF;
-  IF p_target = auth.uid() THEN RAISE EXCEPTION 'You cannot add yourself'; END IF;
+  IF p_target IS NULL OR p_target = auth.uid() THEN RAISE EXCEPTION 'You cannot add yourself'; END IF;
   IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = p_target) THEN RAISE EXCEPTION 'User not found'; END IF;
+  -- Race-free: concurrent A→B and B→A requests both land on the pair index.
+  INSERT INTO public.friendships (requester, addressee) VALUES (auth.uid(), p_target)
+  ON CONFLICT ((LEAST(requester, addressee)), (GREATEST(requester, addressee))) DO NOTHING
+  RETURNING id INTO v_id;
+  IF v_id IS NOT NULL THEN RETURN 'requested'; END IF;
+
   SELECT * INTO f FROM public.friendships
   WHERE LEAST(requester, addressee) = LEAST(auth.uid(), p_target)
     AND GREATEST(requester, addressee) = GREATEST(auth.uid(), p_target)
   FOR UPDATE;
-  IF FOUND THEN
-    IF f.status = 'accepted' THEN RETURN 'already_friends'; END IF;
-    IF f.addressee = auth.uid() THEN  -- they asked me already: accept
-      UPDATE public.friendships SET status = 'accepted', responded_at = now() WHERE id = f.id;
-      RETURN 'accepted';
-    END IF;
-    RETURN 'pending';
+  IF f.status = 'accepted' THEN RETURN 'already_friends'; END IF;
+  IF f.addressee = auth.uid() THEN  -- they asked me already: accept
+    UPDATE public.friendships SET status = 'accepted', responded_at = now() WHERE id = f.id;
+    RETURN 'accepted';
   END IF;
-  INSERT INTO public.friendships (requester, addressee) VALUES (auth.uid(), p_target);
-  RETURN 'requested';
+  RETURN 'pending';
 END $$;
 
 CREATE OR REPLACE FUNCTION public.friend_respond(p_id uuid, p_accept boolean)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 BEGIN
-  IF p_accept THEN
+  IF COALESCE(p_accept, false) THEN
     UPDATE public.friendships SET status = 'accepted', responded_at = now()
     WHERE id = p_id AND addressee = auth.uid() AND status = 'pending';
   ELSE
@@ -762,17 +871,17 @@ $$;
 -- Puzzles: Elo update against the puzzle's rating
 CREATE OR REPLACE FUNCTION public.chess_puzzle_result(p_puzzle_rating int, p_solved boolean)
 RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
-DECLARE v_r int; v_exp numeric; v_new int;
+DECLARE v_r int; v_exp numeric; v_new int; v_solved boolean := COALESCE(p_solved, false);
 BEGIN
   IF auth.uid() IS NULL THEN RAISE EXCEPTION 'Sign in first'; END IF;
   IF p_puzzle_rating IS NULL OR p_puzzle_rating < 100 OR p_puzzle_rating > 3500 THEN RAISE EXCEPTION 'Invalid puzzle rating'; END IF;
   PERFORM public.chess_ensure_player(auth.uid());
   SELECT puzzle_rating INTO v_r FROM public.chess_players WHERE id = auth.uid() FOR UPDATE;
   v_exp := 1 / (1 + power(10::numeric, (p_puzzle_rating - v_r) / 400.0));
-  v_new := GREATEST(100, v_r + round(24 * ((CASE WHEN p_solved THEN 1 ELSE 0 END) - v_exp)));
+  v_new := GREATEST(100, v_r + round(24 * ((CASE WHEN v_solved THEN 1 ELSE 0 END) - v_exp))::int);
   UPDATE public.chess_players SET puzzle_rating = v_new,
-    puzzles_solved = puzzles_solved + CASE WHEN p_solved THEN 1 ELSE 0 END,
-    puzzles_failed = puzzles_failed + CASE WHEN p_solved THEN 0 ELSE 1 END
+    puzzles_solved = puzzles_solved + CASE WHEN v_solved THEN 1 ELSE 0 END,
+    puzzles_failed = puzzles_failed + CASE WHEN v_solved THEN 0 ELSE 1 END
   WHERE id = auth.uid();
   RETURN v_new;
 END $$;
@@ -795,8 +904,23 @@ CREATE OR REPLACE FUNCTION public.chess_sweep()
 RETURNS int LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE r record; n int := 0;
 BEGIN
-  FOR r IN SELECT id FROM public.chess_games WHERE status = 'active' FOR UPDATE SKIP LOCKED LOOP
-    IF public.chess_check_game(r.id) THEN n := n + 1; END IF;
+  -- Only lock games that can actually be decided right now, so the sweeper
+  -- never blocks moves in healthy games.
+  FOR r IN
+    SELECT id FROM public.chess_games
+    WHERE status = 'active' AND (
+      (ply < 2 AND turn_started_at < now() - interval '30 seconds')
+      OR (ply >= 2 AND (
+            turn_started_at + make_interval(secs => (CASE WHEN ply % 2 = 0 THEN white_ms ELSE black_ms END) / 1000.0) <= now()
+         OR white_seen_at < now() - interval '20 seconds'
+         OR black_seen_at < now() - interval '20 seconds')))
+    FOR UPDATE SKIP LOCKED
+  LOOP
+    BEGIN
+      IF public.chess_check_game(r.id) THEN n := n + 1; END IF;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'chess_sweep: game % failed: %', r.id, SQLERRM;  -- one bad row must not stall the rest
+    END;
   END LOOP;
   DELETE FROM public.chess_seeks WHERE pinged_at < now() - interval '1 minute';
   UPDATE public.chess_challenges SET status = 'expired'
@@ -808,11 +932,21 @@ DO $$
 BEGIN
   PERFORM cron.unschedule('chess-sweep') WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'chess-sweep');
   PERFORM cron.schedule('chess-sweep', '5 seconds', 'SELECT public.chess_sweep()');
+  -- A 5-second job writes ~17k rows/day into cron.job_run_details; keep a day of history.
+  PERFORM cron.unschedule('chess-sweep-history') WHERE EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'chess-sweep-history');
+  PERFORM cron.schedule('chess-sweep-history', '17 * * * *',
+    $cmd$DELETE FROM cron.job_run_details WHERE jobid IN (SELECT jobid FROM cron.job WHERE jobname = 'chess-sweep') AND end_time < now() - interval '1 day'$cmd$);
 END $$;
 
 -- ============================================================
--- Privileges
+-- Privileges (Supabase grants EXECUTE on every new function to anon,
+-- authenticated and service_role by default, so revoke explicitly)
 -- ============================================================
+REVOKE ALL ON FUNCTION public.chess_speed(int, int)                          FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.chess_elapsed_ms(timestamptz)                  FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.chess_validate_tc(int, int)                    FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.chess_cannot_mate(text, boolean)               FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.chess_in_active_game(uuid)                     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.chess_ensure_player(uuid)                       FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.chess_player_rating(uuid, text)                 FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.chess_create_game(uuid, uuid, int, int, boolean) FROM PUBLIC, anon, authenticated;
@@ -850,4 +984,5 @@ GRANT EXECUTE ON FUNCTION
   public.friend_request(uuid), public.friend_respond(uuid, boolean), public.friend_remove(uuid),
   public.chess_puzzle_result(int, boolean), public.chess_me()
 TO authenticated;
+REVOKE ALL ON FUNCTION public.chess_lobby_stats() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.chess_lobby_stats() TO anon, authenticated;
